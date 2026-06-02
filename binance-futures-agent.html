@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>⚡ Futures Trader Agent</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Barlow+Condensed:wght@700;800&display=swap');
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#070b14;font-family:'DM Mono','Courier New',monospace;overflow:hidden}
+::-webkit-scrollbar{width:3px}::-webkit-scrollbar-thumb{background:#1a3050;border-radius:2px}
+.tr{cursor:pointer;border-left:3px solid transparent;transition:background .1s}
+.tr:hover{background:#0d1a2a!important}
+.tr.sel{background:#0a1e36!important;border-left-color:#00d4ff!important}
+.btn{cursor:pointer;border:none;border-radius:8px;padding:8px 14px;font-size:12px;font-family:inherit;font-weight:600;transition:all .15s}
+.btn:hover{filter:brightness(1.2)}.btn:disabled{opacity:.3;cursor:not-allowed;filter:none}
+.qb{cursor:pointer;border:1px solid #1a3050;background:#09121e;color:#6a90b8;border-radius:20px;padding:5px 12px;font-size:11px;font-family:inherit;transition:all .15s}
+.qb:hover{border-color:#00d4ff;color:#00d4ff}
+.sb{cursor:pointer;background:#00d4ff;border:none;border-radius:9px;width:42px;height:42px;font-size:15px;color:#000;font-weight:bold;transition:all .15s}
+.sb:hover{background:#00b8e0;transform:scale(1.05)}.sb:disabled{opacity:.3;cursor:not-allowed;transform:none}
+input{font-family:inherit}input::placeholder{color:#2a4a6a}input:focus{outline:none;border-color:#1a4a6a!important}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.2}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes fadeUp{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+@keyframes pumpGlow{0%,100%{box-shadow:0 0 8px rgba(0,255,100,.5),inset 0 0 4px rgba(0,255,100,.1)}50%{box-shadow:0 0 20px rgba(0,255,100,1),inset 0 0 8px rgba(0,255,100,.2)}}
+@keyframes dumpGlow{0%,100%{box-shadow:0 0 8px rgba(255,50,80,.5),inset 0 0 4px rgba(255,50,80,.1)}50%{box-shadow:0 0 20px rgba(255,50,80,1),inset 0 0 8px rgba(255,50,80,.2)}}
+@keyframes alertGlow{0%,100%{box-shadow:0 0 6px rgba(255,200,0,.4)}50%{box-shadow:0 0 16px rgba(255,200,0,.9)}}
+.pump-row{animation:pumpGlow .8s infinite}
+.dump-row{animation:dumpGlow .8s infinite}
+.alert-row{animation:alertGlow 1.2s infinite}
+.msg{animation:fadeUp .2s ease}
+.live{animation:blink 1.5s infinite}
+.spin{animation:spin 1s linear infinite;display:inline-block}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.8);display:flex;align-items:center;justify-content:center;z-index:9999;backdrop-filter:blur(6px)}
+</style>
+</head>
+<body><div id="root"></div>
+<script type="text/babel">
+const {useState,useEffect,useRef,useCallback,useMemo}=React;
+const FAPI="https://fapi.binance.com";
+const LSKEY="fta_v3";
+
+// ── STORAGE ──────────────────────────────────────────────────────────
+function saveKeys(f){try{localStorage.setItem(LSKEY,JSON.stringify(f));}catch{}}
+function loadKeys(){try{const s=localStorage.getItem(LSKEY);return s?JSON.parse(s):null;}catch{return null;}}
+
+// ── BINANCE API ───────────────────────────────────────────────────────
+async function hmac(secret,msg){
+  const enc=new TextEncoder();
+  const key=await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const sig=await crypto.subtle.sign("HMAC",key,enc.encode(msg));
+  return Array.from(new Uint8Array(sig)).map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+async function bfetch(apiKey,apiSecret,path,params={},method="GET"){
+  const ts=Date.now();
+  const qs=new URLSearchParams({...params,timestamp:ts}).toString();
+  const signature=await hmac(apiSecret,qs);
+  const res=await fetch(`${FAPI}${path}?${qs}&signature=${signature}`,{method,headers:{"X-MBX-APIKEY":apiKey}});
+  const data=await res.json();
+  if(!res.ok)throw new Error(data.msg||"HTTP "+res.status);
+  return data;
+}
+
+// ── INDICATORS ────────────────────────────────────────────────────────
+function calcRSI(p,n=14){
+  if(p.length<n+1)return null;
+  let g=0,l=0;
+  for(let i=1;i<=n;i++){const d=p[i]-p[i-1];d>0?g+=d:l-=d;}
+  let ag=g/n,al=l/n;
+  for(let i=n+1;i<p.length;i++){const d=p[i]-p[i-1];ag=(ag*(n-1)+Math.max(d,0))/n;al=(al*(n-1)+Math.max(-d,0))/n;}
+  return al===0?100:100-100/(1+ag/al);
+}
+function calcMA(p,n){return p.length<n?null:p.slice(-n).reduce((a,b)=>a+b,0)/n;}
+function calcBB(p,n=20){
+  if(p.length<n)return null;
+  const sl=p.slice(-n),avg=sl.reduce((a,b)=>a+b,0)/n;
+  const std=Math.sqrt(sl.reduce((s,x)=>s+Math.pow(x-avg,2),0)/n);
+  return{upper:avg+2*std,middle:avg,lower:avg-2*std};
+}
+function calcATR(h,l,c,n=14){
+  if(c.length<n+1)return null;
+  const tr=c.slice(1).map((_,i)=>Math.max(h[i+1]-l[i+1],Math.abs(h[i+1]-c[i]),Math.abs(l[i+1]-c[i])));
+  return tr.slice(-n).reduce((a,b)=>a+b,0)/n;
+}
+function emaArr(p,n){
+  if(p.length<n)return[];
+  const k=2/(n+1);
+  let e=p.slice(0,n).reduce((a,b)=>a+b,0)/n;
+  const res=[e];
+  for(let i=n;i<p.length;i++){e=p[i]*k+e*(1-k);res.push(e);}
+  return res;
+}
+function calcEMA(p,n){const arr=emaArr(p,n);return arr.length?arr[arr.length-1]:null;}
+function calcMACD(p){
+  const e12=emaArr(p,12),e26=emaArr(p,26);
+  if(!e12.length||!e26.length)return null;
+  const len=Math.min(e12.length,e26.length);
+  const line=Array.from({length:len},(_,i)=>e12[e12.length-len+i]-e26[e26.length-len+i]);
+  const sig9=emaArr(line,9);
+  if(!sig9.length)return null;
+  const macdLine=line[line.length-1],sigLine=sig9[sig9.length-1],hist=macdLine-sigLine;
+  let cross=null;
+  if(line.length>=2&&sig9.length>=2){
+    const prevM=line[line.length-2],prevS=sig9[sig9.length-2];
+    if(prevM<prevS&&macdLine>sigLine)cross="BULL";
+    else if(prevM>prevS&&macdLine<sigLine)cross="BEAR";
+  }
+  return{line:macdLine,signal:sigLine,hist,cross};
+}
+function calcVolSpike(vols,n=20){
+  if(vols.length<n+1)return null;
+  const avg=vols.slice(-n-1,-1).reduce((a,b)=>a+b,0)/n;
+  return avg>0?vols[vols.length-1]/avg:null;
+}
+function detectPD(c15,v15,c1h,v1h){
+  if(!c15||c15.length<6)return null;
+  const chg15=((c15[c15.length-1]-c15[c15.length-5])/c15[c15.length-5])*100;
+  const vr15=calcVolSpike(v15,10);
+  const chg1h=c1h.length>=5?((c1h[c1h.length-1]-c1h[c1h.length-5])/c1h[c1h.length-5])*100:0;
+  const vr1h=calcVolSpike(v1h,10);
+  let type=null,strength=0;
+  if(vr15>=2.5&&chg15>1.5){type="PUMP";strength=Math.min(100,Math.round(vr15*15+chg15*5));}
+  else if(vr15>=2.5&&chg15<-1.5){type="DUMP";strength=Math.min(100,Math.round(vr15*15+Math.abs(chg15)*5));}
+  else if(vr1h>=2&&chg1h>2){type="PUMP";strength=Math.min(80,Math.round(vr1h*12+chg1h*4));}
+  else if(vr1h>=2&&chg1h<-2){type="DUMP";strength=Math.min(80,Math.round(vr1h*12+Math.abs(chg1h)*4));}
+  return type?{type,strength,chg15:chg15.toFixed(2),vr15:vr15?.toFixed(1),chg1h:chg1h.toFixed(2),vr1h:vr1h?.toFixed(1)}:null;
+}
+
+// ── OPPORTUNITY SCORE ─────────────────────────────────────────────────
+function calcScore(ind,chgStr,fr){
+  if(!ind)return 0;
+  let s=50;
+  const r=ind.rsi;
+  if(r!=null){if(r<25)s+=28;else if(r<35)s+=16;else if(r<45)s+=6;else if(r>75)s-=28;else if(r>65)s-=16;}
+  if(ind.bb&&ind.current){
+    const rng=ind.bb.upper-ind.bb.lower||1,pos=(ind.current-ind.bb.lower)/rng;
+    if(pos<.12)s+=22;else if(pos<.28)s+=12;else if(pos>.88)s-=22;else if(pos>.72)s-=12;
+  }
+  if(fr!=null){if(fr<-.05)s+=15;else if(fr<0)s+=7;else if(fr>.05)s-=15;else if(fr>.02)s-=7;}
+  const c=parseFloat(chgStr)||0;
+  if(c<-6)s+=12;else if(c<-3)s+=6;else if(c>6)s-=12;
+  if(ind.ma7&&ind.ma25&&ind.current){
+    if(ind.current<ind.ma7&&ind.current<ind.ma25)s+=8;
+    else if(ind.current>ind.ma7&&ind.current>ind.ma25)s-=8;
+  }
+  if(ind.ema9!=null&&ind.ema21!=null){if(ind.ema9>ind.ema21)s+=6;else s-=6;}
+  if(ind.macd){
+    if(ind.macd.cross==="BULL")s+=10;else if(ind.macd.cross==="BEAR")s-=10;
+    else if(ind.macd.hist>0)s+=4;else s-=4;
+  }
+  if(ind.volSpike!=null){if(ind.volSpike>3)s+=12;else if(ind.volSpike>2)s+=7;}
+  return Math.max(0,Math.min(100,Math.round(s)));
+}
+function getSig(s){
+  if(s>=70)return{label:"🟢 LONG",dir:"LONG",color:"#00ff9d",bg:"rgba(0,255,100,.07)"};
+  if(s>=54)return{label:"🟡 BEKLE",dir:"WAIT",color:"#ffd700",bg:"rgba(255,215,0,.07)"};
+  return{label:"🔴 SHORT",dir:"SHORT",color:"#ff4466",bg:"rgba(255,50,80,.07)"};
+}
+
+// ── FORMAT ────────────────────────────────────────────────────────────
+function fp(n){if(!n||isNaN(n))return"—";const a=Math.abs(n);if(a>=10000)return n.toLocaleString("tr-TR",{maximumFractionDigits:1});if(a>=100)return n.toFixed(2);if(a>=1)return n.toFixed(4);if(a>=.01)return n.toFixed(5);return n.toFixed(6);}
+function fv(n){if(n==null||isNaN(n))return"—";const a=Math.abs(n);if(a>=1e9)return(n/1e9).toFixed(2)+"B";if(a>=1e6)return(n/1e6).toFixed(2)+"M";if(a>=1e3)return(n/1e3).toFixed(1)+"K";return n.toFixed(2);}
+
+// ── SPARKLINE ─────────────────────────────────────────────────────────
+function Sparkline({data,up,w=80,h=26}){
+  if(!data||data.length<2)return null;
+  const min=Math.min(...data),max=Math.max(...data),rng=max-min||1;
+  const pts=data.map((v,i)=>`${(i/(data.length-1))*w},${h-((v-min)/rng)*(h-2)-1}`).join(" ");
+  const c=up?"#00ff9d":"#ff4466";
+  return(<svg width={w} height={h}>
+    <defs><linearGradient id="spg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stopColor={c} stopOpacity=".3"/>
+      <stop offset="100%" stopColor={c} stopOpacity="0"/>
+    </linearGradient></defs>
+    <polygon points={`0,${h} ${pts} ${w},${h}`} fill="url(#spg)"/>
+    <polyline points={pts} fill="none" stroke={c} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>);
+}
+
+// ── CONFIRM MODAL ─────────────────────────────────────────────────────
+function ConfirmModal({order,onOk,onCancel}){
+  const [cd,setCd]=useState(5);
+  const isLong=order.side==="BUY";
+  useEffect(()=>{if(cd>0){const t=setTimeout(()=>setCd(x=>x-1),1000);return()=>clearTimeout(t);}},[cd]);
+  return(
+    <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&onCancel()}>
+      <div style={{width:400,background:"#080f1e",border:`2px solid ${isLong?"#00ff9d":"#ff4466"}`,borderRadius:14,padding:"26px 24px"}}>
+        <div style={{fontFamily:"'Barlow Condensed',sans-serif",fontSize:22,fontWeight:800,color:"#fff",textAlign:"center",marginBottom:4}}>⚠️ EMİR ONAYI</div>
+        <div style={{fontSize:11,color:"#4a6a8a",textAlign:"center",marginBottom:16}}>GERÇEK PARA İŞLEMİ</div>
+        <div style={{background:"#0a1628",border:"1px solid #1a3050",borderRadius:9,padding:"12px 14px",marginBottom:14}}>
+          {[["Sembol",order.symbol],["Yön",isLong?"📈 LONG":"📉 SHORT"],["Miktar",`$${order.usd} · ${order.qty} ${order.symbol.replace("USDT","")}`],["Kaldıraç",order.lev+"x"],["Stop Loss","$"+order.sl],["Take Profit 1","$"+order.tp1],["Take Profit 2","$"+order.tp2]].map(([k,v])=>(
+            <div key={k} style={{display:"flex",justifyContent:"space-between",padding:"4px 0",borderBottom:"1px solid #0d1e30",fontSize:12}}>
+              <span style={{color:"#3a5a7a"}}>{k}</span><span style={{color:"#c8d8f0",fontWeight:600}}>{v}</span>
+            </div>
+          ))}
+        </div>
+        <div style={{background:"rgba(255,50,50,.07)",border:"1px solid rgba(255,50,50,.2)",borderRadius:7,padding:"9px 12px",fontSize:11,color:"#ff9999",marginBottom:14,lineHeight:1.6}}>
+          ⚠️ Gerçek Binance hesabınızda işlem açılır. Yatırım tavsiyesi değildir.
+        </div>
+        <div style={{display:"flex",gap:8}}>
+          <button onClick={onCancel} className="btn" style={{flex:1,background:"#0a1628",border:"1px solid #1a3050",color:"#6a90b8"}}>İPTAL</button>
+          <button onClick={()=>cd===0&&onOk()} disabled={cd>0} className="btn"
+            style={{flex:1,background:cd===0?(isLong?"linear-gradient(135deg,#003a18,#006030)":"linear-gradient(135deg,#3a0018,#600020)"):"#0a1628",color:cd===0?"#fff":"#3a5a7a",border:`1px solid ${cd===0?(isLong?"#00ff9d":"#ff4466"):"#1a3050"}`}}>
+            {cd>0?`Bekleyin (${cd}s)`:`ONAYLA ${isLong?"✅":"🔴"}`}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── ORDER PANEL ───────────────────────────────────────────────────────
+function OrderPanel({ticker,cdata,apiKey,apiSecret,onDone}){
+  const price=ticker?parseFloat(ticker.lastPrice):0;
+  const ind=cdata?.indicators;
+  const fr=cdata?.fundingRate??0;
+  const sc=ind?calcScore(ind,ticker?.priceChangePercent||"0",fr):50;
+  const sg=getSig(sc);
+  const [side,setSide]=useState("BUY");
+  const [lev,setLev]=useState(5);
+  const [usd,setUsd]=useState("100");
+  const [csl,setCsl]=useState(""),[ctp1,setCtp1]=useState(""),[ctp2,setCtp2]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [res,setRes]=useState(null);
+  const [pending,setPending]=useState(null);
+  const [positions,setPositions]=useState([]);
+
+  const atrVal=ind?.atr||price*.018;
+  const dir=side==="BUY"?1:-1;
+  const autoSL=fp(price-dir*atrVal*1.5);
+  const autoTP1=fp(price+dir*atrVal*2);
+  const autoTP2=fp(price+dir*atrVal*4);
+  const sl=csl||autoSL,tp1=ctp1||autoTP1,tp2=ctp2||autoTP2;
+  const qty=price>0?((parseFloat(usd||0)*lev)/price).toFixed(3):"—";
+
+  const loadPos=useCallback(async()=>{
+    if(!apiKey||!ticker)return;
+    try{const d=await bfetch(apiKey,apiSecret,"/fapi/v2/positionRisk",{symbol:ticker.symbol});setPositions(d.filter(p=>parseFloat(p.positionAmt)!==0));}catch{}
+  },[apiKey,apiSecret,ticker?.symbol]);
+
+  useEffect(()=>{loadPos();const iv=setInterval(loadPos,8000);return()=>clearInterval(iv);},[ticker?.symbol]);
+
+  const setLeverage=async(l)=>{
+    try{await bfetch(apiKey,apiSecret,"/fapi/v1/leverage",{symbol:ticker.symbol,leverage:l},"POST");setLev(l);}
+    catch(e){setRes({ok:false,msg:"Kaldıraç hatası: "+e.message});}
+  };
+
+  const confirm=async(o)=>{
+    setPending(null);setBusy(true);setRes(null);
+    try{
+      await bfetch(apiKey,apiSecret,"/fapi/v1/leverage",{symbol:o.symbol,leverage:o.lev},"POST");
+      const main=await bfetch(apiKey,apiSecret,"/fapi/v1/order",{symbol:o.symbol,side:o.side,type:"MARKET",quantity:o.qty},"POST");
+      const cs=o.side==="BUY"?"SELL":"BUY";
+      await bfetch(apiKey,apiSecret,"/fapi/v1/order",{symbol:o.symbol,side:cs,type:"STOP_MARKET",stopPrice:o.sl,closePosition:"true",timeInForce:"GTE_GTC"},"POST").catch(()=>{});
+      await bfetch(apiKey,apiSecret,"/fapi/v1/order",{symbol:o.symbol,side:cs,type:"TAKE_PROFIT_MARKET",stopPrice:o.tp1,quantity:(parseFloat(o.qty)/2).toFixed(3),reduceOnly:"true",timeInForce:"GTE_GTC"},"POST").catch(()=>{});
+      await bfetch(apiKey,apiSecret,"/fapi/v1/order",{symbol:o.symbol,side:cs,type:"TAKE_PROFIT_MARKET",stopPrice:o.tp2,closePosition:"true",timeInForce:"GTE_GTC"},"POST").catch(()=>{});
+      setRes({ok:true,msg:`✅ ${o.symbol} ${o.side==="BUY"?"LONG":"SHORT"} açıldı!\nSL:$${o.sl} TP1:$${o.tp1} TP2:$${o.tp2}\nID:${main.orderId}`});
+      onDone&&onDone(o,main);loadPos();
+    }catch(e){setRes({ok:false,msg:"❌ "+e.message});}
+    setBusy(false);
+  };
+
+  const closePos=async(pos)=>{
+    const amt=parseFloat(pos.positionAmt);
+    try{
+      await bfetch(apiKey,apiSecret,"/fapi/v1/order",{symbol:pos.symbol,side:amt>0?"SELL":"BUY",type:"MARKET",quantity:Math.abs(amt).toFixed(3),reduceOnly:"true"},"POST");
+      setRes({ok:true,msg:"✅ Pozisyon kapatıldı"});loadPos();
+    }catch(e){setRes({ok:false,msg:"❌ "+e.message});}
+  };
+
+  if(!ticker)return <div style={{padding:20,color:"#2a4a6a",fontSize:12}}>Sol listeden coin seçin</div>;
+
+  return(
+    <div style={{height:"100%",overflowY:"auto",padding:"12px 14px",display:"flex",flexDirection:"column",gap:9}}>
+      {pending&&<ConfirmModal order={pending} onOk={confirm} onCancel={()=>setPending(null)}/>}
+      <div style={{background:sg.bg,border:`1px solid ${sg.color}40`,borderRadius:10,padding:"10px 13px"}}>
+        <div style={{display:"flex",justifyContent:"space-between"}}>
+          <div>
+            <div style={{fontFamily:"'Barlow Condensed',sans-serif",fontSize:20,fontWeight:800,color:"#fff"}}>{ticker.symbol}</div>
+            <div style={{fontSize:12,fontWeight:600,color:sg.color,marginTop:2}}>{sg.label} · {sc}/100</div>
+          </div>
+          <div style={{textAlign:"right"}}>
+            <div style={{fontFamily:"'Barlow Condensed',sans-serif",fontSize:20,color:"#fff",fontWeight:700}}>${fp(price)}</div>
+            <div style={{fontSize:10,color:parseFloat(ticker.priceChangePercent)>=0?"#00ff9d":"#ff4466"}}>
+              {parseFloat(ticker.priceChangePercent)>=0?"▲":"▼"} {Math.abs(parseFloat(ticker.priceChangePercent)).toFixed(2)}%
+            </div>
+          </div>
+        </div>
+        {cdata?.pumpDump&&(
+          <div style={{marginTop:8,background:cdata.pumpDump.type==="PUMP"?"rgba(0,255,100,.1)":"rgba(255,50,80,.1)",border:`1px solid ${cdata.pumpDump.type==="PUMP"?"#00ff9d":"#ff4466"}`,borderRadius:6,padding:"4px 10px",animation:"blink .6s infinite"}}>
+            <span style={{fontSize:12,fontWeight:800,color:cdata.pumpDump.type==="PUMP"?"#00ff9d":"#ff4466"}}>{cdata.pumpDump.type==="PUMP"?"🚀 PUMP":"💥 DUMP"} · Güç:{cdata.pumpDump.strength}</span>
+            <span style={{fontSize:9,color:"#4a6a8a",marginLeft:8}}>Vol×{cdata.pumpDump.vr15} · 15m:{cdata.pumpDump.chg15}%</span>
+          </div>
+        )}
+      </div>
+      <div style={{display:"flex",gap:6}}>
+        {[["BUY","📈 LONG","#00ff9d","#003a18","#006030"],["SELL","📉 SHORT","#ff4466","#3a0018","#600020"]].map(([s,l,c,b1,b2])=>(
+          <button key={s} className="btn" onClick={()=>setSide(s)}
+            style={{flex:1,background:side===s?`linear-gradient(135deg,${b1},${b2})`:"#0a1220",border:`2px solid ${side===s?c:"#1a3050"}`,color:side===s?c:"#3a5a7a",fontSize:14}}>
+            {l}
+          </button>
+        ))}
+      </div>
+      <div>
+        <div style={{fontSize:9,color:"#2a4a6a",letterSpacing:2,marginBottom:5}}>KALDIRAÇ</div>
+        <div style={{display:"flex",gap:4}}>
+          {[1,2,3,5,10,20].map(l=>(
+            <button key={l} onClick={()=>setLeverage(l)} className="btn"
+              style={{flex:1,background:lev===l?"#0d2a40":"#08111e",border:`1px solid ${lev===l?"#00d4ff":"#0d1e30"}`,color:lev===l?"#00d4ff":"#3a5a7a",padding:"5px 2px",fontSize:11}}>
+              {l}x
+            </button>
+          ))}
+        </div>
+      </div>
+      <div>
+        <div style={{fontSize:9,color:"#2a4a6a",letterSpacing:2,marginBottom:5}}>MİKTAR (USD)</div>
+        <div style={{display:"flex",gap:4,marginBottom:5}}>
+          {["50","100","250","500"].map(v=>(
+            <button key={v} onClick={()=>setUsd(v)} className="btn"
+              style={{flex:1,background:usd===v?"#0d2a40":"#08111e",border:`1px solid ${usd===v?"#00d4ff":"#0d1e30"}`,color:usd===v?"#00d4ff":"#3a5a7a",padding:"5px 2px",fontSize:11}}>
+              ${v}
+            </button>
+          ))}
+        </div>
+        <input value={usd} onChange={e=>setUsd(e.target.value)} placeholder="Özel $"
+          style={{width:"100%",background:"#070b14",border:"1px solid #0d1e30",borderRadius:7,padding:"7px 10px",color:"#c8d8f0",fontSize:12}}/>
+        <div style={{fontSize:10,color:"#2a4a6a",marginTop:3}}>{qty} {ticker.symbol.replace("USDT","")} · Pozisyon: ${(parseFloat(usd||0)*lev).toFixed(0)}</div>
+      </div>
+      <div>
+        <div style={{fontSize:9,color:"#2a4a6a",letterSpacing:2,marginBottom:5}}>SL / TP (boş=otomatik)</div>
+        {[["SL","#ff4466",csl,setCsl,autoSL],["TP1","#44cc88",ctp1,setCtp1,autoTP1],["TP2","#44aaff",ctp2,setCtp2,autoTP2]].map(([l,c,val,set,auto])=>(
+          <div key={l} style={{display:"flex",alignItems:"center",gap:6,marginBottom:4}}>
+            <span style={{fontSize:9,color:c,width:26,flexShrink:0}}>{l}</span>
+            <input value={val} onChange={e=>set(e.target.value)} placeholder={`$${auto}`}
+              style={{flex:1,background:"#070b14",border:`1px solid ${c}30`,borderRadius:6,padding:"5px 8px",color:"#c8d8f0",fontSize:11}}/>
+          </div>
+        ))}
+      </div>
+      <div style={{display:"flex",gap:5}}>
+        {[["GİRİŞ","$"+fp(price),"#8aadcc"],["STOP","$"+sl,"#ff4466"],["TP1","$"+tp1,"#44cc88"],["TP2","$"+tp2,"#44aaff"]].map(([l,v,c])=>(
+          <div key={l} style={{flex:1,background:"#0a1220",border:`1px solid ${c}25`,borderRadius:7,padding:"5px 6px",textAlign:"center"}}>
+            <div style={{fontSize:8,color:c,letterSpacing:1}}>{l}</div>
+            <div style={{fontSize:9,fontWeight:600,color:c,marginTop:1}}>{v}</div>
+          </div>
+        ))}
+      </div>
+      <button onClick={()=>qty!=="—"&&setPending({symbol:ticker.symbol,side,lev,qty,usd,sl,tp1,tp2})} disabled={busy||qty==="—"} className="btn"
+        style={{width:"100%",padding:"11px",fontSize:14,fontFamily:"'Barlow Condensed',sans-serif",fontWeight:700,letterSpacing:1,background:busy?"#0a1628":side==="BUY"?"linear-gradient(135deg,#00a050,#006030)":"linear-gradient(135deg,#a00030,#600020)",color:busy?"#3a5a7a":"#fff",border:"none",borderRadius:9}}>
+        {busy?"GÖNDERİLİYOR...":`${side==="BUY"?"📈 LONG":"📉 SHORT"} AÇ · ${lev}x · $${usd}`}
+      </button>
+      {res&&<div style={{background:res.ok?"rgba(0,200,80,.08)":"rgba(255,50,80,.08)",border:`1px solid ${res.ok?"#00aa50":"#aa2040"}`,borderRadius:7,padding:"9px 11px",fontSize:11,color:res.ok?"#66ffaa":"#ff8899",whiteSpace:"pre-wrap"}}>{res.msg}</div>}
+      <div style={{fontSize:9,color:"#2a4a6a",letterSpacing:2,marginBottom:4}}>AÇIK POZİSYONLAR</div>
+      {positions.length===0?<div style={{fontSize:11,color:"#1a3a5a"}}>Açık pozisyon yok</div>:positions.map((pos,i)=>{
+        const amt=parseFloat(pos.positionAmt),pnl=parseFloat(pos.unRealizedProfit),isL=amt>0;
+        return(<div key={i} style={{background:"#0a1220",border:`1px solid ${isL?"#00ff9d25":"#ff446625"}`,borderRadius:8,padding:"9px 11px",marginBottom:4}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <div>
+              <div style={{fontSize:11,fontWeight:600,color:isL?"#00ff9d":"#ff4466"}}>{isL?"📈":"📉"} {Math.abs(amt)} {pos.symbol.replace("USDT","")}</div>
+              <div style={{fontSize:9,color:"#3a5a7a",marginTop:2}}>Giriş:${fp(parseFloat(pos.entryPrice))} · Liq:${fp(parseFloat(pos.liquidationPrice))}</div>
+            </div>
+            <div style={{textAlign:"right"}}>
+              <div style={{fontSize:12,fontWeight:700,color:pnl>=0?"#00ff9d":"#ff4466"}}>{pnl>=0?"+":""}{pnl.toFixed(2)} USDT</div>
+              <button onClick={()=>closePos(pos)} className="btn" style={{marginTop:4,background:"rgba(255,50,80,.1)",border:"1px solid #aa2040",color:"#ff6688",padding:"3px 9px",fontSize:10}}>KAPAT ✕</button>
+            </div>
+          </div>
+        </div>);
+      })}
+    </div>
+  );
+}
+
+// ── LOGIN ─────────────────────────────────────────────────────────────
+function Login({onConnect}){
+  const saved=loadKeys();
+  const [f,setF]=useState({bk:saved?.bk||"",bs:saved?.bs||"",ak:saved?.ak||"",tt:saved?.tt||"",tc:saved?.tc||""});
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState("");
+  const hasSaved=!!(saved?.bk&&saved?.ak);
+  const upd=(k,v)=>setF(p=>({...p,[k]:v}));
+  const go=async()=>{
+    if(!f.bk||!f.bs||!f.ak){setErr("Binance ve Anthropic key zorunlu");return;}
+    setBusy(true);setErr("");
+    try{
+      await bfetch(f.bk.trim(),f.bs.trim(),"/fapi/v2/balance");
+      const cfg={bk:f.bk.trim(),bs:f.bs.trim(),ak:f.ak.trim(),tt:f.tt.trim(),tc:f.tc.trim()};
+      saveKeys(cfg);onConnect(cfg);
+    }catch(e){setErr("Binance hatası: "+e.message);}
+    setBusy(false);
+  };
+  return(
+    <div style={{background:"#070b14",minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
+      <div style={{width:460,background:"#0a1220",border:"1px solid #0d2030",borderRadius:16,padding:"30px 28px"}}>
+        <div style={{textAlign:"center",marginBottom:20}}>
+          <div style={{fontFamily:"'Barlow Condensed',sans-serif",fontSize:28,fontWeight:800,color:"#fff",letterSpacing:1}}><span style={{color:"#f0b90b"}}>⚡</span> FUTURES TRADER AGENT</div>
+          <div style={{fontSize:10,color:"#2a4a6a",letterSpacing:2,marginTop:4}}>BINANCE USDT-M · AI · TRADE · TELEGRAM</div>
+        </div>
+        {hasSaved&&(
+          <div style={{background:"rgba(0,200,80,.08)",border:"1px solid #00aa5040",borderRadius:9,padding:"10px 14px",marginBottom:14,display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+            <div>
+              <div style={{fontSize:11,color:"#44cc88",fontWeight:600}}>✅ Kayıtlı bilgiler yüklendi</div>
+              <div style={{fontSize:10,color:"#2a5a3a",marginTop:2}}>Direkt BAĞLAN butonuna basabilirsiniz</div>
+            </div>
+            <button onClick={()=>{try{localStorage.removeItem(LSKEY);}catch{}setF({bk:"",bs:"",ak:"",tt:"",tc:""}); }} style={{background:"none",border:"1px solid #3a5a3a",borderRadius:6,color:"#4a8a6a",fontSize:10,padding:"4px 9px",cursor:"pointer",fontFamily:"inherit"}}>Sil</button>
+          </div>
+        )}
+        <div style={{background:"#061018",border:"1px solid #0d2030",borderRadius:9,padding:"10px 13px",marginBottom:14,fontSize:11,color:"#4a7a9a",lineHeight:1.7}}>
+          🔒 Keyler bu cihaza kaydedilir, sunucuya gönderilmez<br/>
+          <span style={{color:"#2a5a3a"}}>✓ Binance: Futures işlem + okuma izni gerekli</span>
+        </div>
+        {[["BİNANCE API KEY","bk","text","Binance API Key"],["BİNANCE SECRET KEY","bs","password","Binance Secret Key"],["ANTHROPİC API KEY","ak","password","sk-ant-..."],["TELEGRAM BOT TOKEN (opsiyonel)","tt","text","1234567890:ABCdef..."],["TELEGRAM CHAT ID (opsiyonel)","tc","text","-1001234567890"]].map(([l,k,t,ph])=>(
+          <div key={k} style={{marginBottom:10}}>
+            <div style={{fontSize:9,color:"#2a4a6a",letterSpacing:2,marginBottom:4}}>{l}</div>
+            <input type={t} value={f[k]} onChange={e=>upd(k,e.target.value)} onKeyDown={e=>e.key==="Enter"&&go()} placeholder={ph}
+              style={{width:"100%",background:"#070b14",border:`1px solid ${f[k]?"#1a3a50":"#0d2030"}`,borderRadius:7,padding:"9px 11px",color:"#c8d8f0",fontSize:12}}/>
+          </div>
+        ))}
+        {err&&<div style={{background:"#1a0810",border:"1px solid #3a1020",borderRadius:7,padding:"8px 11px",fontSize:11,color:"#ff6688",marginBottom:10}}>{err}</div>}
+        <button onClick={go} disabled={busy} className="btn"
+          style={{width:"100%",background:busy?"#0a3a4a":"linear-gradient(135deg,#f0b90b,#ff8c00)",border:"none",borderRadius:9,padding:"12px",color:busy?"#4a8aaa":"#000",fontSize:15,fontWeight:700,fontFamily:"'Barlow Condensed',sans-serif",letterSpacing:1}}>
+          {busy?"BAĞLANIYOR...":hasSaved?"BAĞLAN → (Kayıtlı)":"BAĞLAN →"}
+        </button>
+        <div style={{textAlign:"center",fontSize:10,color:"#1a3a5a",marginTop:10}}>⚠️ Withdraw izni vermeyin · İşlem + okuma yeterli</div>
+      </div>
+    </div>
+  );
+}
+
+// ── SYSTEM PROMPT ─────────────────────────────────────────────────────
+const SYS=`Sen Binance Futures uzman trader ajanısın.
+- 🟢 LONG / 🔴 SHORT / 🟡 BEKLE sinyali
+- Giriş fiyatı, SL, TP1, TP2
+- Önerilen kaldıraç (3x-10x)
+- Güven skoru /10, MACD ve EMA cross yorumu
+- PUMP/DUMP varsa özellikle belirt
+- Türkçe, net, kısa
+- ⚠️ "Bu yatırım tavsiyesi değildir"`;
+
+// ── APP ───────────────────────────────────────────────────────────────
+function App(){
+  const [cfg,setCfg]=useState(null);
+  if(!cfg)return <Login onConnect={setCfg}/>;
+  return <Main cfg={cfg} onOut={()=>setCfg(null)}/>;
+}
+
+// ── MAIN ──────────────────────────────────────────────────────────────
+function Main({cfg,onOut}){
+  const {bk,bs,ak,tt,tc}=cfg;
+  const [tickers,setTickers]=useState([]);
+  const [cdata,setCdata]=useState({});
+  const [prog,setProg]=useState(0);
+  const [scanning,setScanning]=useState(false);
+  const [sel,setSel]=useState(null);
+  const [balance,setBalance]=useState(null);
+  const [msgs,setMsgs]=useState([{role:"assistant",content:"Bağlantı başarılı ⚡\n\nTüm coinler taranıyor...\n🚀 PUMP / 💥 DUMP coinler listenin EN ÜSTÜNDE çıkar ve tıklayana kadar yanıp söner.\n⚡ Yüksek fırsat coinleri altın renkli titreşir."}]);
+  const [input,setInput]=useState("");
+  const [aiLoad,setAiLoad]=useState(false);
+  const [search,setSearch]=useState("");
+  const [sortBy,setSortBy]=useState("score");
+  const [status,setStatus]=useState("loading");
+  const [tab,setTab]=useState("chat");
+  const [seen,setSeen]=useState(new Set());
+  const [lastScan,setLastScan]=useState(null);
+  const [countdown,setCountdown]=useState(null);
+  const [pdTick,setPdTick]=useState(0); // pump/dump alert tetikleyici
+  const chatRef=useRef(null);
+  const scanRef=useRef(false);
+  const tickersRef=useRef([]);
+
+  useEffect(()=>{tickersRef.current=tickers;},[tickers]);
+
+  const tg=useCallback(async(text)=>{
+    if(!tt||!tc)return;
+    try{await fetch(`https://api.telegram.org/bot${tt}/sendMessage`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:tc,text,parse_mode:"HTML"})});}catch{}
+  },[tt,tc]);
+
+  const loadTickers=useCallback(async()=>{
+    try{
+      const data=await bfetch(bk,bs,"/fapi/v1/ticker/24hr");
+      const top=data.filter(t=>t.symbol.endsWith("USDT")&&!t.symbol.includes("_")).sort((a,b)=>parseFloat(b.quoteVolume)-parseFloat(a.quoteVolume)).slice(0,100);
+      setTickers(top);setStatus("ok");
+      setSel(s=>s||top[0]);
+      return top;
+    }catch(e){setStatus("err:"+e.message);return[];}
+  },[bk,bs]);
+
+  const fetchOne=useCallback(async(symbol)=>{
+    try{
+      const [kl1h,kl15m,fund]=await Promise.all([
+        bfetch(bk,bs,"/fapi/v1/klines",{symbol,interval:"1h",limit:100}),
+        bfetch(bk,bs,"/fapi/v1/klines",{symbol,interval:"15m",limit:30}),
+        bfetch(bk,bs,"/fapi/v1/premiumIndex",{symbol}),
+      ]);
+      const c=kl1h.map(k=>parseFloat(k[4])),h=kl1h.map(k=>parseFloat(k[2])),l=kl1h.map(k=>parseFloat(k[3])),v1h=kl1h.map(k=>parseFloat(k[5]));
+      const c15=kl15m.map(k=>parseFloat(k[4])),v15=kl15m.map(k=>parseFloat(k[5]));
+      const ind={
+        rsi:calcRSI(c),ma7:calcMA(c,7),ma25:calcMA(c,25),ma99:calcMA(c,99),
+        bb:calcBB(c),current:c[c.length-1],closes:c.slice(-40),
+        atr:calcATR(h,l,c),ema9:calcEMA(c,9),ema21:calcEMA(c,21),
+        macd:calcMACD(c),volSpike:calcVolSpike(v1h,20),
+      };
+      const pd=detectPD(c15,v15,c,v1h);
+      return{indicators:ind,fundingRate:parseFloat(fund.lastFundingRate)*100,pumpDump:pd};
+    }catch{return null;}
+  },[bk,bs]);
+
+  const scanAll=useCallback(async(list,force=false)=>{
+    if(scanRef.current&&!force)return;
+    scanRef.current=true;setScanning(true);setProg(0);
+    for(let i=0;i<list.length;i+=5){
+      if(!scanRef.current)break;
+      await Promise.all(list.slice(i,i+5).map(async t=>{
+        const d=await fetchOne(t.symbol);
+        if(d)setCdata(prev=>({...prev,[t.symbol]:d}));
+      }));
+      setProg(Math.min(100,Math.round((i+5)/list.length*100)));
+      await new Promise(r=>setTimeout(r,180));
+    }
+    setScanning(false);scanRef.current=false;setLastScan(new Date());
+  },[fetchOne]);
+
+  const loadBal=useCallback(async()=>{
+    try{const d=await bfetch(bk,bs,"/fapi/v2/balance");const u=d.find(b=>b.asset==="USDT");setBalance(u?parseFloat(u.availableBalance).toFixed(2):null);}catch{}
+  },[bk,bs]);
+
+  // İlk yükleme
+  useEffect(()=>{
+    (async()=>{await loadBal();const list=await loadTickers();if(list.length)scanAll(list);})();
+    // 15sn fiyat + anlık pump/dump kontrolü
+    const ivP=setInterval(async()=>{
+      await loadTickers();
+      await loadBal();
+      // Her 15sn: sadece 15m kline çekip pump/dump güncelle (hafif)
+      const cur=tickersRef.current;
+      if(cur.length){
+        const sample=cur.slice(0,20); // top 20 hacimli coini anlık tara
+        await Promise.all(sample.map(async t=>{
+          try{
+            const [kl15m,kl1h]=await Promise.all([
+              bfetch(bk,bs,"/fapi/v1/klines",{symbol:t.symbol,interval:"15m",limit:20}),
+              bfetch(bk,bs,"/fapi/v1/klines",{symbol:t.symbol,interval:"1h",limit:20}),
+            ]);
+            const c15=kl15m.map(k=>parseFloat(k[4])),v15=kl15m.map(k=>parseFloat(k[5]));
+            const c1h=kl1h.map(k=>parseFloat(k[4])),v1h=kl1h.map(k=>parseFloat(k[5]));
+            const pd=detectPD(c15,v15,c1h,v1h);
+            setCdata(prev=>{
+              const existing=prev[t.symbol];
+              if(!existing)return prev;
+              const hadPD=existing.pumpDump?.type;
+              const hasPD=pd?.type;
+              if(hasPD&&!hadPD)setPdTick(x=>x+1); // yeni pump/dump -> alert tetikle
+              return {...prev,[t.symbol]:{...existing,pumpDump:pd}};
+            });
+          }catch{}
+        }));
+      }
+    },15000);
+    // 5dk indikatör taraması
+    const ivS=setInterval(async()=>{
+      setSeen(new Set());
+      const list=await loadTickers();
+      if(list.length)scanAll(list,true);
+    },5*60*1000);
+    return()=>{clearInterval(ivP);clearInterval(ivS);scanRef.current=false;};
+  },[]);
+
+  // Geri sayım
+  useEffect(()=>{
+    if(!lastScan)return;
+    const next=new Date(lastScan.getTime()+5*60*1000);
+    const iv=setInterval(()=>{
+      const s=Math.max(0,Math.round((next-new Date())/1000));
+      setCountdown(s);
+      if(s===0)clearInterval(iv);
+    },1000);
+    return()=>clearInterval(iv);
+  },[lastScan]);
+
+  // Telegram + alert tespiti
+  useEffect(()=>{
+    if(scanning)return;
+    const ns=new Set(seen);
+    const cur=tickersRef.current;
+    // PUMP/DUMP
+    const pds=cur.filter(t=>{const d=cdata[t.symbol];return d?.pumpDump&&!ns.has("pd_"+t.symbol);});
+    if(pds.length&&tt&&tc){
+      const lines=pds.slice(0,5).map(t=>{const pd=cdata[t.symbol].pumpDump;return `${pd.type==="PUMP"?"🚀 PUMP":"💥 DUMP"} <b>${t.symbol}</b> Güç:${pd.strength} Vol×${pd.vr15} 15m:${pd.chg15}%`;});
+      tg("🚨 <b>PUMP/DUMP</b>\n\n"+lines.join("\n\n")+"\n\n⚠️ Yatırım tavsiyesi değildir");
+    }
+    pds.forEach(t=>ns.add("pd_"+t.symbol));
+    // Yüksek fırsat
+    const high=cur.filter(t=>{const d=cdata[t.symbol];return d&&!d.pumpDump&&calcScore(d.indicators,t.priceChangePercent,d.fundingRate??0)>=72&&!ns.has(t.symbol);});
+    if(high.length&&tt&&tc){
+      const lines=high.slice(0,5).map(t=>{const d=cdata[t.symbol];const s=calcScore(d.indicators,t.priceChangePercent,d.fundingRate??0);const sg=getSig(s);return `${sg.label} <b>${t.symbol}</b> Skor:${s} RSI:${d.indicators.rsi?.toFixed(1)||"—"} MACD:${d.indicators.macd?.cross||"—"}`;});
+      tg("⚡ <b>FIRSAT</b>\n\n"+lines.join("\n\n")+"\n\n⚠️ Yatırım tavsiyesi değildir");
+    }
+    high.forEach(t=>ns.add(t.symbol));
+    if(pds.length||high.length)setSeen(ns);
+  },[scanning,pdTick]);
+
+  useEffect(()=>{chatRef.current?.scrollIntoView({behavior:"smooth"});},[msgs]);
+
+  const sorted=useMemo(()=>[...tickers].sort((a,b)=>{
+    const da=cdata[a.symbol],db=cdata[b.symbol];
+    const pda=da?.pumpDump,pdb=db?.pumpDump;
+    if(pda&&!pdb)return -1;if(!pda&&pdb)return 1;
+    if(pda&&pdb)return pdb.strength-pda.strength;
+    if(sortBy==="score"){
+      const sa=da?calcScore(da.indicators,a.priceChangePercent,da.fundingRate??0):0;
+      const sb=db?calcScore(db.indicators,b.priceChangePercent,db.fundingRate??0):0;
+      return sb-sa;
+    }
+    if(sortBy==="volume")return parseFloat(b.quoteVolume)-parseFloat(a.quoteVolume);
+    return Math.abs(parseFloat(b.priceChangePercent))-Math.abs(parseFloat(a.priceChangePercent));
+  }),[tickers,cdata,sortBy]);
+
+  const filtered=useMemo(()=>sorted.filter(t=>t.symbol.toLowerCase().includes(search.toLowerCase())),[sorted,search]);
+
+  const buildCtx=useCallback((t,d)=>{
+    if(!t||!d?.indicators)return"";
+    const ind=d.indicators,price=parseFloat(t.lastPrice),sc=calcScore(ind,t.priceChangePercent,d.fundingRate),sg=getSig(sc);
+    const av=ind.atr||price*.018,dr=sg.dir==="LONG"?1:-1,pd=d.pumpDump;
+    return `${t.symbol} $${fp(price)} ${parseFloat(t.priceChangePercent).toFixed(2)}% Vol:$${fv(parseFloat(t.quoteVolume))}
+Funding:${d.fundingRate?.toFixed(4)||"N/A"}% | Skor:${sc}/100 | ${sg.label}
+RSI:${ind.rsi?.toFixed(2)||"N/A"} MA7:${ind.ma7?fp(ind.ma7):"N/A"} MA25:${ind.ma25?fp(ind.ma25):"N/A"} MA99:${ind.ma99?fp(ind.ma99):"N/A"}
+BB:Üst${ind.bb?fp(ind.bb.upper):"N/A"} Orta${ind.bb?fp(ind.bb.middle):"N/A"} Alt${ind.bb?fp(ind.bb.lower):"N/A"}
+EMA9:${ind.ema9?fp(ind.ema9):"N/A"} EMA21:${ind.ema21?fp(ind.ema21):"N/A"} Cross:${ind.ema9&&ind.ema21?(ind.ema9>ind.ema21?"BULL":"BEAR"):"N/A"}
+MACD Line:${ind.macd?.line?.toFixed(4)||"N/A"} Hist:${ind.macd?.hist?.toFixed(4)||"N/A"} Cross:${ind.macd?.cross||"—"}
+VolSpike:${ind.volSpike?ind.volSpike.toFixed(2)+"x":"N/A"} ATR:${ind.atr?fp(ind.atr):"N/A"}
+${pd?`⚠️ ${pd.type} TESPİT: Güç${pd.strength} Vol×${pd.vr15} 15m:${pd.chg15}% 1h:${pd.chg1h}%`:"PUMP/DUMP: Yok"}
+AutoSL:$${fp(price-dr*av*1.5)} TP1:$${fp(price+dr*av*2)} TP2:$${fp(price+dr*av*4)}`;
+  },[]);
+
+  const sendAI=async(override)=>{
+    const text=(override||input).trim();if(!text||aiLoad)return;
+    setInput("");
+    const ctx=sel&&cdata[sel.symbol]?buildCtx(sel,cdata[sel.symbol]):"";
+    const newMsgs=[...msgs,{role:"user",content:text}];
+    setMsgs(newMsgs);setAiLoad(true);
+    try{
+      const res=await fetch("https://api.anthropic.com/v1/messages",{
+        method:"POST",
+        headers:{"Content-Type":"application/json","x-api-key":ak,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
+        body:JSON.stringify({model:"claude-sonnet-4-20250514",max_tokens:1200,system:SYS,
+          messages:newMsgs.map((m,i)=>({role:m.role,content:m.role==="user"&&i===newMsgs.length-1?(ctx?ctx+"\n\nSoru: "+m.content:m.content):m.content}))})
+      });
+      const d=await res.json();
+      const reply=d.content?.[0]?.text||"Hata.";
+      setMsgs(p=>[...p,{role:"assistant",content:reply}]);
+      if(tt&&tc&&(reply.includes("LONG")||reply.includes("SHORT")))tg(`⚡ <b>${sel?.symbol}</b>\n\n${reply.slice(0,600)}`);
+    }catch(e){setMsgs(p=>[...p,{role:"assistant",content:"⚠️ AI hatası: "+e.message}]);}
+    setAiLoad(false);
+  };
+
+  const selData=sel?cdata[sel.symbol]:null;
+  const selChg=sel?parseFloat(sel.priceChangePercent):0;
+  const selUp=selChg>=0;
+  const selSc=selData?calcScore(selData.indicators,sel.priceChangePercent,selData.fundingRate??0):null;
+  const selSg=selSc!=null?getSig(selSc):null;
+  const isErr=status.startsWith("err");
+
+  return(
+    <div style={{fontFamily:"'DM Mono','Courier New',monospace",background:"#070b14",height:"100vh",color:"#c8d8f0",display:"flex",flexDirection:"column",overflow:"hidden"}}>
+      {/* HEADER */}
+      <div style={{background:"#04080f",borderBottom:"1px solid #0d1e30",padding:"8px 14px",display:"flex",alignItems:"center",gap:10,flexShrink:0,flexWrap:"wrap"}}>
+        <span style={{fontFamily:"'Barlow Condensed',sans-serif",fontWeight:800,fontSize:17,color:"#fff",letterSpacing:1}}><span style={{color:"#f0b90b"}}>⚡</span> FUTURES TRADER</span>
+        <span style={{fontSize:9,color:"#2a4a6a",letterSpacing:2}}>BINANCE · USDT-M · TOP 100</span>
+        {scanning&&<><span className="spin" style={{color:"#f0b90b",fontSize:11}}>◌</span><span style={{fontSize:10,color:"#4a6a4a"}}>{prog}%</span><div style={{width:40,height:2,background:"#0d1e30",borderRadius:1}}><div style={{width:prog+"%",height:"100%",background:"#f0b90b",borderRadius:1}}/></div></>}
+        <div style={{marginLeft:"auto",display:"flex",alignItems:"center",gap:10,fontSize:11}}>
+          {balance!=null&&<span style={{color:"#4a8a6a"}}>💰 ${balance}</span>}
+          {tt&&<span style={{fontSize:9,color:"#2a4a7a"}}>📱 TG</span>}
+          {status==="ok"&&!scanning&&<>
+            <span className="live" style={{width:5,height:5,background:"#00ff9d",borderRadius:"50%",display:"inline-block"}}/>
+            <span style={{color:"#2a5a3a"}}>CANLI</span>
+            {lastScan&&<span style={{fontSize:9,color:"#1a4a2a"}}>{lastScan.toLocaleTimeString("tr-TR")}</span>}
+            {countdown!=null&&<span style={{fontSize:9,color:"#1a3a5a"}}>→{countdown}s</span>}
+          </>}
+          {isErr&&<span style={{color:"#ff4466",fontSize:9}}>⚠️ Hata</span>}
+          <button onClick={onOut} style={{background:"none",border:"1px solid #1a2a3a",borderRadius:5,color:"#3a5a7a",fontSize:9,padding:"2px 7px",cursor:"pointer",fontFamily:"inherit"}}>ÇIKIŞ</button>
+        </div>
+      </div>
+
+      <div style={{display:"flex",flex:1,overflow:"hidden"}}>
+        {/* SIDEBAR */}
+        <div style={{width:195,background:"#04080f",borderRight:"1px solid #0d1e30",display:"flex",flexDirection:"column",flexShrink:0}}>
+          <div style={{padding:"7px 8px 5px",borderBottom:"1px solid #0d1e30"}}>
+            <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Ara..."
+              style={{width:"100%",background:"#0a1220",border:"1px solid #0d1e30",borderRadius:6,padding:"5px 8px",color:"#c8d8f0",fontSize:11,marginBottom:5}}/>
+            <div style={{display:"flex",gap:3}}>
+              {[["score","🔥 Fırsat"],["volume","📊 Hacim"],["change","⚡ Değişim"]].map(([k,l])=>(
+                <button key={k} onClick={()=>setSortBy(k)} style={{flex:1,background:sortBy===k?"#0d2040":"#070d18",border:`1px solid ${sortBy===k?"#00d4ff":"#0d1e30"}`,borderRadius:4,color:sortBy===k?"#00d4ff":"#3a5a7a",fontSize:8,padding:"3px 1px",cursor:"pointer",fontFamily:"inherit"}}>{l}</button>
+              ))}
+            </div>
+            <div style={{fontSize:9,color:"#1a3a5a",marginTop:4,display:"flex",justifyContent:"space-between"}}>
+              <span>{scanning?`Taranıyor ${prog}%`:`${filtered.length} coin`}</span>
+              <span style={{color:"#2a4a6a"}}>🚀={Object.values(cdata).filter(d=>d?.pumpDump?.type==="PUMP").length} 💥={Object.values(cdata).filter(d=>d?.pumpDump?.type==="DUMP").length}</span>
+            </div>
+          </div>
+          <div style={{overflowY:"auto",flex:1}}>
+            {filtered.map(t=>{
+              const c=parseFloat(t.priceChangePercent),up=c>=0;
+              const d=cdata[t.symbol];
+              const sc=d?calcScore(d.indicators,t.priceChangePercent,d.fundingRate??0):null;
+              const sg=sc!=null?getSig(sc):null;
+              const pd=d?.pumpDump||null;
+              const isAlert=!pd&&sc!=null&&sc>=70&&!seen.has(t.symbol);
+              const isSel=sel?.symbol===t.symbol;
+              const rowClass=`tr${isSel?" sel":""}${pd?(pd.type==="PUMP"?" pump-row":" dump-row"):isAlert?" alert-row":""}`;
+              return(
+                <div key={t.symbol} className={rowClass}
+                  onClick={()=>{setSel(t);if(pd||isAlert)setSeen(p=>new Set([...p,pd?"pd_"+t.symbol:t.symbol]));}}
+                  style={{
+                    padding:"6px 9px",borderBottom:"1px solid #060d18",
+                    borderLeft:`3px solid ${pd?(pd.type==="PUMP"?"#00ff9d":"#ff4466"):isAlert?"#ffd700":(isSel?"#00d4ff":"transparent")}`,
+                    background:pd?(pd.type==="PUMP"?"rgba(0,255,100,.03)":"rgba(255,50,80,.03)"):undefined,
+                  }}>
+                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                    <div>
+                      <div style={{display:"flex",alignItems:"center",gap:3}}>
+                        {pd&&<span style={{fontSize:11,animation:"blink .5s infinite"}}>{pd.type==="PUMP"?"🚀":"💥"}</span>}
+                        <span style={{fontFamily:"'Barlow Condensed',sans-serif",fontWeight:700,fontSize:13,color:isSel?"#00d4ff":pd?(pd.type==="PUMP"?"#00ff9d":"#ff4466"):isAlert?"#ffd700":"#d0e0f0"}}>{t.symbol.replace("USDT","")}</span>
+                        {pd&&<span style={{fontSize:9,fontWeight:800,color:pd.type==="PUMP"?"#00ff9d":"#ff4466"}}>{pd.strength}</span>}
+                        {!pd&&sc!=null&&<span style={{fontSize:9,color:sg.color,fontWeight:700}}>{sc}</span>}
+                        {sc==null&&scanning&&<span className="spin" style={{fontSize:8,color:"#2a4a6a"}}>◌</span>}
+                        {!pd&&isAlert&&<span style={{animation:"blink .6s infinite",fontSize:9}}>🔔</span>}
+                      </div>
+                      <div style={{fontSize:8,color:"#2a4a6a",display:"flex",gap:5}}>
+                        <span>${fv(parseFloat(t.quoteVolume))}</span>
+                        {pd&&<span style={{color:pd.type==="PUMP"?"#00aa55":"#aa3344",fontWeight:600}}>Vol×{pd.vr15}</span>}
+                      </div>
+                    </div>
+                    <div style={{textAlign:"right"}}>
+                      <div style={{fontSize:10,fontWeight:600,color:up?"#00ff9d":"#ff4466"}}>{up?"+":""}{c.toFixed(2)}%</div>
+                      {pd?<div style={{fontSize:9,fontWeight:800,color:pd.type==="PUMP"?"#00ff9d":"#ff4466"}}>{pd.type}</div>:sg&&<div style={{fontSize:8,color:sg.color}}>{sg.dir}</div>}
+                    </div>
+                  </div>
+                  <div style={{marginTop:3,height:2,background:"#0a1220",borderRadius:1}}>
+                    <div style={{height:"100%",width:(pd?pd.strength:sc||0)+"%",background:pd?(pd.type==="PUMP"?"#00ff9d":"#ff4466"):sg?.color||"#3a5a7a",borderRadius:1,opacity:.6}}/>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* MAIN */}
+        <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden"}}>
+          {sel&&(
+            <div style={{background:"#060c18",borderBottom:"1px solid #0d1e30",padding:"8px 14px",flexShrink:0}}>
+              {!selData
+                ?<div style={{fontSize:11,color:"#1a3a5a"}}><span className="spin">◌</span> Yükleniyor...</div>
+                :<div style={{display:"flex",gap:14,alignItems:"center",flexWrap:"wrap"}}>
+                  <div>
+                    <div style={{fontFamily:"'Barlow Condensed',sans-serif",fontWeight:800,fontSize:22,color:"#fff"}}>${fp(parseFloat(sel.lastPrice))}</div>
+                    <div style={{fontSize:10,color:selUp?"#00ff9d":"#ff4466",fontWeight:600}}>{selUp?"▲":"▼"} {Math.abs(selChg).toFixed(2)}% · ${fv(parseFloat(sel.quoteVolume))}</div>
+                  </div>
+                  {selSg&&<div style={{background:selSg.bg,border:`1px solid ${selSg.color}50`,borderRadius:6,padding:"4px 10px",fontSize:12,color:selSg.color,fontWeight:600}}>{selSg.label} · {selSc}/100</div>}
+                  {selData.pumpDump&&(
+                    <div style={{background:selData.pumpDump.type==="PUMP"?"rgba(0,255,100,.1)":"rgba(255,50,80,.1)",border:`1px solid ${selData.pumpDump.type==="PUMP"?"#00ff9d":"#ff4466"}`,borderRadius:6,padding:"4px 12px",animation:"blink .6s infinite"}}>
+                      <span style={{fontSize:12,fontWeight:800,color:selData.pumpDump.type==="PUMP"?"#00ff9d":"#ff4466"}}>{selData.pumpDump.type==="PUMP"?"🚀 PUMP":"💥 DUMP"} · {selData.pumpDump.strength}</span>
+                      <span style={{fontSize:9,color:"#4a6a8a",marginLeft:8}}>Vol×{selData.pumpDump.vr15} · 15m:{selData.pumpDump.chg15}%</span>
+                    </div>
+                  )}
+                  {selData.indicators&&<div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
+                    {[
+                      {l:"RSI",v:selData.indicators.rsi?selData.indicators.rsi.toFixed(1):"—",c:selData.indicators.rsi>70?"#ff4466":selData.indicators.rsi<30?"#00ff9d":"#8aadcc"},
+                      {l:"EMA",v:selData.indicators.ema9&&selData.indicators.ema21?(selData.indicators.ema9>selData.indicators.ema21?"▲ BULL":"▼ BEAR"):"—",c:selData.indicators.ema9>selData.indicators.ema21?"#00ff9d":"#ff4466"},
+                      {l:"MACD",v:selData.indicators.macd?(selData.indicators.macd.cross==="BULL"?"🔺BULL":selData.indicators.macd.cross==="BEAR"?"🔻BEAR":selData.indicators.macd.hist>0?"↑+":"↓−"):"—",c:selData.indicators.macd?.cross==="BULL"?"#00ff9d":selData.indicators.macd?.cross==="BEAR"?"#ff4466":"#8aadcc"},
+                      {l:"Vol×",v:selData.indicators.volSpike?selData.indicators.volSpike.toFixed(1)+"x":"—",c:selData.indicators.volSpike>3?"#ffaa00":selData.indicators.volSpike>2?"#ffcc44":"#4a6a8a"},
+                      {l:"Fund",v:selData.fundingRate!=null?selData.fundingRate.toFixed(4)+"%":"—",c:selData.fundingRate>0?"#ff4466":"#00ff9d"},
+                    ].map(it=>(
+                      <div key={it.l}><div style={{fontSize:8,color:"#1a3a5a",letterSpacing:1.5}}>{it.l}</div><div style={{fontSize:11,fontWeight:600,color:it.c}}>{it.v}</div></div>
+                    ))}
+                  </div>}
+                  <div style={{marginLeft:"auto"}}><Sparkline data={selData.indicators?.closes||[]} up={selUp}/></div>
+                </div>}
+            </div>
+          )}
+
+          {/* TABS */}
+          <div style={{display:"flex",borderBottom:"1px solid #0d1e30",background:"#050a12",flexShrink:0}}>
+            {[["chat","💬 AI Analiz"],["trade","⚡ İşlem Aç"]].map(([k,l])=>(
+              <button key={k} onClick={()=>setTab(k)} style={{padding:"8px 18px",background:"none",border:"none",borderBottom:`2px solid ${tab===k?"#00d4ff":"transparent"}`,color:tab===k?"#00d4ff":"#3a5a7a",fontSize:12,cursor:"pointer",fontFamily:"inherit",fontWeight:tab===k?600:400}}>{l}</button>
+            ))}
+          </div>
+
+          {/* CHAT */}
+          {tab==="chat"&&(<>
+            <div style={{flex:1,overflowY:"auto",padding:"12px 14px 8px",display:"flex",flexDirection:"column",gap:10}}>
+              {msgs.map((m,i)=>(
+                <div key={i} className="msg" style={{display:"flex",justifyContent:m.role==="user"?"flex-end":"flex-start",gap:7,alignItems:"flex-start"}}>
+                  {m.role==="assistant"&&<div style={{width:24,height:24,borderRadius:6,background:"linear-gradient(135deg,#f0b90b,#ff6b00)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,flexShrink:0,marginTop:2}}>⚡</div>}
+                  <div style={{maxWidth:"76%",background:m.role==="user"?"linear-gradient(135deg,#0d2240,#081828)":"#0a1628",border:`1px solid ${m.role==="user"?"#1a3a60":"#0d1e30"}`,borderRadius:m.role==="user"?"11px 11px 3px 11px":"11px 11px 11px 3px",padding:"8px 12px",fontSize:12,lineHeight:1.8,color:"#c8d8f0",whiteSpace:"pre-wrap",wordBreak:"break-word"}}>{m.content}</div>
+                </div>
+              ))}
+              {aiLoad&&<div style={{display:"flex",gap:7}}><div style={{width:24,height:24,borderRadius:6,background:"linear-gradient(135deg,#f0b90b,#ff6b00)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10}}>⚡</div><div style={{background:"#0a1628",border:"1px solid #0d1e30",borderRadius:"11px 11px 11px 3px",padding:"8px 12px",fontSize:12,color:"#3a5a7a"}}>Analiz ediliyor<span style={{animation:"blink .8s infinite"}}>...</span></div></div>}
+              <div ref={chatRef}/>
+            </div>
+            <div style={{padding:"0 14px 5px",display:"flex",gap:5,flexWrap:"wrap",flexShrink:0}}>
+              {[["📊 Tam Analiz",`${sel?.symbol||"coin"} için sinyal, SL, TP1, TP2, kaldıraç öner`],["🚀 Pump/Dump",`${sel?.symbol||"coin"} pump veya dump mu? Detaylı açıkla`],["📈 EMA+MACD",`${sel?.symbol||"coin"} EMA cross ve MACD sinyalini yorumla`],["🔥 Top 5",`Şu an en yüksek fırsat skorlu 5 coini karşılaştır`]].map(([l,q])=>(
+                <button key={l} className="qb" onClick={()=>sendAI(q)}>{l}</button>
+              ))}
+            </div>
+            <div style={{padding:"5px 14px 10px",borderTop:"1px solid #0d1e30",display:"flex",gap:7,flexShrink:0}}>
+              <input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==="Enter"&&!e.shiftKey&&sendAI()} placeholder={sel?`${sel.symbol} sor... (Enter)`:"Coin seçin..."}
+                style={{flex:1,background:"#04080f",border:"1px solid #0d1e30",borderRadius:8,padding:"8px 12px",color:"#c8d8f0",fontSize:12}}/>
+              <button className="sb" onClick={()=>sendAI()} disabled={aiLoad||!input.trim()}>▲</button>
+            </div>
+          </>)}
+
+          {/* TRADE */}
+          {tab==="trade"&&(
+            <div style={{flex:1,overflow:"hidden"}}>
+              <OrderPanel ticker={sel} cdata={selData} apiKey={bk} apiSecret={bs}
+                onDone={(o,r)=>{
+                  tg(`⚡ <b>İŞLEM</b> ${o.symbol} ${o.side==="BUY"?"📈 LONG":"📉 SHORT"} ${o.lev}x\nSL:$${o.sl} TP1:$${o.tp1} TP2:$${o.tp2}\nID:${r.orderId}`);
+                  setMsgs(p=>[...p,{role:"assistant",content:`✅ İşlem açıldı!\n${o.symbol} ${o.side==="BUY"?"LONG":"SHORT"} ${o.lev}x\nSL:$${o.sl} | TP1:$${o.tp1} | TP2:$${o.tp2}`}]);
+                }}/>
+            </div>
+          )}
+
+          <div style={{textAlign:"center",fontSize:9,color:"#0d2030",paddingBottom:4,flexShrink:0}}>⚠️ Yatırım tavsiyesi değildir · Futures yüksek risk içerir · Kaldıraç tüm sermayenizi kaybettirebilir</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+</script>
+</body>
+</html>
